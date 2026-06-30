@@ -100,6 +100,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._watched = new Set();  // 모니터 중복 방지(같은 폴더 이중 감시 차단)
         this._idleId = 0;
         this._trailingId = 0;
+        this._retryId = 0;          // 백오프 종료 후 자가복구 1회 재시도 타이머
         this._lastFetchMs = 0;      // 마지막 fetch 시각 (monotonic ms)
         this._backoffUntilMs = 0;   // 이 시각 전까지는 fetch 억제 (429 백오프)
         this._fetchInFlight = false; // 진행 중 fetch 중복 방지
@@ -127,8 +128,10 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         const refreshItem = new PopupMenu.PopupMenuItem('지금 새로고침');
         refreshItem.connect('activate', () => {
-            if (!this._destroyed)
-                this._doFetch();
+            if (this._destroyed)
+                return;
+            this._backoffUntilMs = 0;   // 사용자가 직접 누른 건 백오프 무시하고 즉시 시도
+            this._doFetch();
         });
         this.menu.addMenuItem(refreshItem);
     }
@@ -162,6 +165,10 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         if (this._trailingId) {
             GLib.Source.remove(this._trailingId);
             this._trailingId = 0;
+        }
+        if (this._retryId) {
+            GLib.Source.remove(this._retryId);
+            this._retryId = 0;
         }
         if (this._cancellable) {
             this._cancellable.cancel();
@@ -367,7 +374,18 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
                 this._backoffUntilMs = GLib.get_monotonic_time() / 1000 + RATE_LIMIT_BACKOFF_MS;
                 this._setError(`${GLYPH} ⏳`, COLOR_WARN,
                     '요청 과다 — 잠시 후 자동 재시도',
-                    '레이트리밋(토큰 정상). 활동 시 다시 시도합니다.');
+                    '레이트리밋(토큰 정상). 곧 자동으로 다시 시도합니다.');
+                // 자가복구: 백오프가 끝나면 활동이 없어도 한 번 스스로 다시 시도해
+                // 한도가 풀렸는데 ⏳ 가 그대로 남는 것을 방지.
+                if (this._retryId)
+                    GLib.Source.remove(this._retryId);
+                this._retryId = GLib.timeout_add(
+                    GLib.PRIORITY_DEFAULT, RATE_LIMIT_BACKOFF_MS + 1000, () => {
+                        this._retryId = 0;
+                        if (!this._destroyed && this.visible)
+                            this._doFetch();
+                        return GLib.SOURCE_REMOVE;
+                    });
                 break;
             case 'auth':
                 this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
