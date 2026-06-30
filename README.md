@@ -12,13 +12,13 @@ The data is exactly what `claude /usage` shows — utilization **percent used** 
 
 ## How it works
 
-- **Event-driven ("battery-style"), zero polling.** Instead of a timer, it uses
-  `Gio.FileMonitor` (kernel inotify) on `~/.claude/projects/*/*.jsonl`. It only fetches
-  usage while Claude Code is actually active (i.e. a session file is being written):
-  - first activity after idle → fetch immediately (leading)
-  - during continuous activity → at most one fetch per 15 s (cooldown)
-  - when activity stops → one final fetch after 6 s (trailing, to capture the settled value)
-  - after 180 s of no activity → the indicator hides itself from the panel
+- **Simple periodic polling.** Fetches usage once every `POLL_SECONDS` (default 5 min) and
+  shows it. Real-time isn't needed and 5-minute spacing keeps the call rate light
+  (~12 requests/hour), so it never trips the endpoint's rate limit.
+- **Always visible, stable.** The indicator stays in the panel; once a value is fetched it
+  stays put. Transient failures (rate-limit blips, network) are ignored and the last good
+  number is kept — no flickering between a percentage and an error glyph. Only a persistent
+  auth failure (expired token) shows a red `⚠`.
 - The panel label only repaints when the displayed value actually changes (1% granularity).
 
 ## Data source & auth

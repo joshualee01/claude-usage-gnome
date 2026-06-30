@@ -1,20 +1,21 @@
-// Claude Usage — GNOME Shell 패널 확장 (이벤트 기반 / "배터리식")
+// Claude Usage — GNOME Shell 패널 확장 (단순 주기 폴링 / "그냥 켜져있는 프로그램")
 //
-// 동작: 타이머 폴링 없음. Claude Code 가 실제로 동작할 때만(=세션 jsonl 이 써질 때만)
-//       Gio.FileMonitor(커널 inotify, 폴링 0)가 감지해 usage 를 가져온다.
-//   - 유휴 후 첫 활동 → 즉시 fetch (leading, 즉각 반영)
-//   - 연속 활동 중   → 최대 COOLDOWN 간격으로만 fetch
-//   - 활동이 멎으면  → TRAILING 후 마지막 한 번 fetch (갱신된 서버값 확정)
-//   - IDLE_HIDE 동안 활동 없으면 패널에서 숨김. 쓰기 시작하면 즉시 다시 나타남.
-//   - 패널 라벨은 표시값(1% 단위)이 실제로 바뀔 때만 다시 그림.
+// 동작: POLL_SECONDS 마다 한 번 usage 를 가져와 패널에 표시한다. 그게 전부다.
+//   - 실시간성 불필요 → 5분 간격이면 충분하고, 호출도 시간당 ~12회로 가볍다.
+//   - 항상 보인다(유휴 숨김 없음). 한 번 받은 값은 계속 떠 있다.
+//   - 일시적 실패(레이트리밋·네트워크)는 무시하고 마지막 정상값을 유지 → 깜빡이지 않음.
+//     (값을 한 번도 못 받은 콜드스타트에서만 '…' 표시)
+//   - 토큰 만료 같은 지속적 인증 실패만 빨간 ⚠ 로 알린다.
+//   - 패널 라벨은 표시값(1% 단위)이 실제로 바뀔 때만 다시 그린다.
 //
 // 데이터: api.anthropic.com/api/oauth/usage (Claude Code `/usage` 와 동일)
 // 인증:   ~/.claude/.credentials.json 의 claudeAiOauth.accessToken (Claude Code 가 자동 갱신)
 //         토큰은 argv 가 아니라 curl 설정(stdin, `-K -`)으로 넘겨 /proc·ps 노출을 막는다.
 //
-// 안정성 주석: 확장은 gnome-shell 프로세스 안에서 직접 돌기 때문에, 비동기/타이머/모니터
-//   콜백이 파괴된 위젯을 건드리면 셸 전체가 죽을 수 있다. 모든 콜백은 _destroyed 가드를
-//   통과한 뒤에만 위젯에 손을 댄다.
+// 안정성 주석: 확장은 gnome-shell 프로세스 안에서 직접 돈다. 비동기/타이머 콜백이 파괴된
+//   위젯을 건드리면 셸 전체가 죽을 수 있으므로, 모든 콜백은 _destroyed 가드를 통과한
+//   뒤에만 위젯에 손을 댄다. 생명주기 위험은 단 하나 — 반복 타이머 + 진행 중 fetch —
+//   둘 다 stop()에서 확실히 정리한다.
 
 import St from 'gi://St';
 import Gio from 'gi://Gio';
@@ -30,16 +31,12 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const HOME = GLib.get_home_dir();
 const CRED_PATH = GLib.build_filenamev([HOME, '.claude', '.credentials.json']);
-const PROJECTS_DIR = GLib.build_filenamev([HOME, '.claude', 'projects']);
 
-const COOLDOWN_MS = 30000;        // 연속 활동 중 fetch 최소 간격 (비공식 엔드포인트라 보수적으로)
-const TRAILING_MS = 6000;         // 마지막 활동 후 최종 fetch 까지 대기
-const IDLE_HIDE_SECONDS = 180;    // 이 시간 동안 활동 없으면 패널에서 숨김
+const POLL_SECONDS = 300;         // 폴링 간격 (5분 — 실시간 불필요, 호출 가볍게)
 const CURL_TIMEOUT = '15';        // curl --max-time (초)
-const RATE_LIMIT_BACKOFF_MS = 60000;  // 429 수신 후 추가 호출 억제 시간 (윈도우 미공개 → 추정값)
 
 const GLYPH = '⟠';                // 패널 라벨 접두 글리프
-const COLOR_ERROR = '#e06c75';    // 에러 상태 (빨강)
+const COLOR_ERROR = '#e06c75';    // 인증 오류 상태 (빨강)
 const COLOR_HIGH = '#e06c75';     // 사용률 ≥80% (빨강) — 의미상 에러와 별개라 분리
 const COLOR_WARN = '#e5c07b';     // 사용률 ≥50% (노랑)
 const THRESHOLD_HIGH = 80;        // 빨강 임계 사용률 %
@@ -71,22 +68,22 @@ function rounded(v) {
 }
 
 // 응답 본문을 분류한다 (순수 함수 — 네트워크/위젯 의존 0, 오프라인 테스트 가능).
-// 반환 kind: 'ok'(+data) | 'rate_limit' | 'auth' | 'bad'
-//   rate_limit: 429 (토큰 정상, 요청 과다) — 잠시 후 자동 재시도
-//   auth:       authentication_error 등 (토큰 만료/로그인 필요)
-//   bad:        비-JSON(프록시 HTML 등)·형식 불일치 — 네트워크 문제로 취급
+// 반환 kind: 'ok'(+data) | 'auth' | 'transient'
+//   ok:        정상 데이터
+//   auth:      authentication_error 등 — 토큰 만료/로그인 필요 (지속적 → 알림)
+//   transient: 429·비-JSON·형식 불일치 — 일시적 → 무시하고 마지막 값 유지
 function classifyResponse(stdout) {
     let data;
     try {
         data = JSON.parse(stdout);
     } catch (_e) {
-        return {kind: 'bad'};
+        return {kind: 'transient'};   // 비-JSON(프록시 HTML 등)
     }
     if (data?.error)
-        return {kind: data.error.type === 'rate_limit_error' ? 'rate_limit' : 'auth'};
+        return {kind: data.error.type === 'authentication_error' ? 'auth' : 'transient'};
     if (data?.five_hour)
         return {kind: 'ok', data};
-    return {kind: 'bad'};
+    return {kind: 'transient'};
 }
 
 const ClaudeUsageIndicator = GObject.registerClass(
@@ -96,15 +93,10 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         this._destroyed = false;
         this._cancellable = new Gio.Cancellable();
-        this._monitors = [];
-        this._watched = new Set();  // 모니터 중복 방지(같은 폴더 이중 감시 차단)
-        this._idleId = 0;
-        this._trailingId = 0;
-        this._retryId = 0;          // 백오프 종료 후 자가복구 1회 재시도 타이머
-        this._lastFetchMs = 0;      // 마지막 fetch 시각 (monotonic ms)
-        this._backoffUntilMs = 0;   // 이 시각 전까지는 fetch 억제 (429 백오프)
+        this._pollId = 0;           // 반복 폴링 타이머
         this._fetchInFlight = false; // 진행 중 fetch 중복 방지
         this._lastLabel = null;     // 1%-가드: 직전 표시 문자열
+        this._hasValue = false;     // 한 번이라도 정상값을 받았는가 (콜드스타트 판별)
 
         this._label = new St.Label({
             text: `${GLYPH} …`,
@@ -128,173 +120,35 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         const refreshItem = new PopupMenu.PopupMenuItem('지금 새로고침');
         refreshItem.connect('activate', () => {
-            if (this._destroyed)
-                return;
-            this._backoffUntilMs = 0;   // 사용자가 직접 누른 건 백오프 무시하고 즉시 시도
-            this._doFetch();
+            if (!this._destroyed)
+                this._doFetch();
         });
         this.menu.addMenuItem(refreshItem);
     }
 
     // ── 시작 / 정리 ────────────────────────────────────────────────
     start() {
-        this._setupMonitors();
-        // 최근에 쓰던 중이었다면(셸 재시작 등) 바로 보여주고, 아니면 숨긴 채 대기.
-        if (this._recentActivity(IDLE_HIDE_SECONDS)) {
-            this.visible = true;
-            this._doFetch();
-            this._resetIdleTimer();
-        } else {
-            this.visible = false;
-        }
+        this.visible = true;
+        this._doFetch();            // 켜자마자 한 번
+        this._pollId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT, POLL_SECONDS, () => {
+                if (!this._destroyed)
+                    this._doFetch();
+                return GLib.SOURCE_CONTINUE;   // 계속 반복
+            });
     }
 
     stop() {
         // 가장 먼저 가드를 세워, 정리 도중·이후에 도착하는 콜백이 위젯을 못 건드리게.
         this._destroyed = true;
-
-        for (const m of this._monitors)
-            m.cancel();
-        this._monitors = [];
-        this._watched.clear();
-
-        if (this._idleId) {
-            GLib.Source.remove(this._idleId);
-            this._idleId = 0;
-        }
-        if (this._trailingId) {
-            GLib.Source.remove(this._trailingId);
-            this._trailingId = 0;
-        }
-        if (this._retryId) {
-            GLib.Source.remove(this._retryId);
-            this._retryId = 0;
+        if (this._pollId) {
+            GLib.Source.remove(this._pollId);
+            this._pollId = 0;
         }
         if (this._cancellable) {
             this._cancellable.cancel();
             this._cancellable = null;
         }
-    }
-
-    // ── 파일 모니터 (inotify) ──────────────────────────────────────
-    _setupMonitors() {
-        const base = Gio.File.new_for_path(PROJECTS_DIR);
-        this._addMonitor(base, true);   // 새 프로젝트 폴더 생성 감시
-        try {
-            const e = base.enumerate_children(
-                'standard::name,standard::type',
-                Gio.FileQueryInfoFlags.NONE, null);
-            let info;
-            while ((info = e.next_file(null)) !== null) {
-                if (info.get_file_type() === Gio.FileType.DIRECTORY)
-                    this._addMonitor(base.get_child(info.get_name()), false);
-            }
-            e.close(null);
-        } catch (_e) {
-            // projects 디렉토리가 아직 없을 수 있음 — base 모니터가 생성 시 잡음
-        }
-    }
-
-    _addMonitor(file, isBase) {
-        if (this._destroyed)
-            return;
-        const path = file.get_path();
-        if (path && this._watched.has(path))
-            return;                 // 이미 감시 중 — 이중 모니터 방지
-
-        let mon;
-        try {
-            mon = file.monitor_directory(Gio.FileMonitorFlags.NONE, null);
-        } catch (_e) {
-            return;
-        }
-        mon.set_rate_limit(2000);   // 내장 1차 합치기
-        mon.connect('changed', (_m, f, _other, evt) => {
-            if (this._destroyed)
-                return;
-            if (isBase) {
-                // 새 프로젝트 폴더가 생기면 그 폴더도 감시 대상에 추가
-                if (evt === Gio.FileMonitorEvent.CREATED &&
-                    GLib.file_test(f.get_path(), GLib.FileTest.IS_DIR))
-                    this._addMonitor(f, false);
-                return;
-            }
-            if (!f.get_basename().endsWith('.jsonl'))
-                return;
-            this._onActivity();
-        });
-        this._monitors.push(mon);
-        if (path)
-            this._watched.add(path);
-    }
-
-    // ── 활동 → fetch 스케줄 (leading + cooldown + trailing) ─────────
-    _onActivity() {
-        if (this._destroyed)
-            return;
-        this.visible = true;
-        this._resetIdleTimer();
-
-        const nowMs = GLib.get_monotonic_time() / 1000;
-        if (nowMs - this._lastFetchMs >= COOLDOWN_MS)
-            this._doFetch();        // leading: 즉각 반영
-
-        // trailing: 마지막 활동 후 한 번 더(갱신된 서버값 확정)
-        if (this._trailingId)
-            GLib.Source.remove(this._trailingId);
-        this._trailingId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TRAILING_MS, () => {
-            this._trailingId = 0;
-            if (!this._destroyed)
-                this._doFetch();
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    _resetIdleTimer() {
-        if (this._idleId)
-            GLib.Source.remove(this._idleId);
-        this._idleId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, IDLE_HIDE_SECONDS, () => {
-            this._idleId = 0;
-            if (!this._destroyed)
-                this.visible = false;   // 유휴 → 패널에서 숨김
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    // projects 하위 jsonl 중 maxSeconds 이내 수정된 게 있는지 (start 시 1회).
-    _recentActivity(maxSeconds) {
-        const base = Gio.File.new_for_path(PROJECTS_DIR);
-        let newest = 0;
-        try {
-            const e = base.enumerate_children(
-                'standard::name,standard::type',
-                Gio.FileQueryInfoFlags.NONE, null);
-            let info;
-            while ((info = e.next_file(null)) !== null) {
-                if (info.get_file_type() !== Gio.FileType.DIRECTORY)
-                    continue;
-                const sub = base.get_child(info.get_name());
-                const e2 = sub.enumerate_children(
-                    'standard::name,time::modified',
-                    Gio.FileQueryInfoFlags.NONE, null);
-                let i2;
-                while ((i2 = e2.next_file(null)) !== null) {
-                    if (!i2.get_name().endsWith('.jsonl'))
-                        continue;
-                    const m = i2.get_attribute_uint64('time::modified');
-                    if (m > newest)
-                        newest = m;
-                }
-                e2.close(null);
-            }
-            e.close(null);
-        } catch (_e) {
-            return false;
-        }
-        if (newest === 0)
-            return false;
-        const nowSec = GLib.get_real_time() / 1e6;
-        return (nowSec - newest) < maxSeconds;
     }
 
     // ── fetch & 렌더 ───────────────────────────────────────────────
@@ -322,16 +176,10 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             return;
         if (this._fetchInFlight)
             return;                 // 진행 중인 요청이 있으면 새로 띄우지 않음
-        const nowMs = GLib.get_monotonic_time() / 1000;
-        if (nowMs < this._backoffUntilMs)
-            return;                 // 429 백오프 중 — 호출 억제 (패널엔 이미 ⏳ 표시)
-        this._lastFetchMs = nowMs;
 
         const token = readToken();
         if (!token) {
-            this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
-                '토큰 없음 (.credentials.json)',
-                '~/.claude 에서 Claude Code 로그인 상태 확인');
+            this._onAuthFail('토큰 없음 (.credentials.json)');
             return;
         }
 
@@ -344,8 +192,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
                 Gio.SubprocessFlags.STDOUT_PIPE |
                 Gio.SubprocessFlags.STDERR_PIPE);
         } catch (_e) {
-            this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
-                'curl 실행 실패', 'curl 이 설치돼 있는지 확인');
+            this._onTransient();    // curl 실행 실패도 일시적 취급
             return;
         }
 
@@ -365,38 +212,31 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
                 return;
 
             const r = classifyResponse(stdout);
-            switch (r.kind) {
-            case 'ok':
+            if (r.kind === 'ok') {
                 this._update(r.data);
-                break;
-            case 'rate_limit':
-                // 토큰은 정상 — 단지 호출 과다. 빨강 ⚠ 대신 노랑 ⏳ 로 구분하고 백오프.
-                this._backoffUntilMs = GLib.get_monotonic_time() / 1000 + RATE_LIMIT_BACKOFF_MS;
-                this._setError(`${GLYPH} ⏳`, COLOR_WARN,
-                    '요청 과다 — 잠시 후 자동 재시도',
-                    '레이트리밋(토큰 정상). 곧 자동으로 다시 시도합니다.');
-                // 자가복구: 백오프가 끝나면 활동이 없어도 한 번 스스로 다시 시도해
-                // 한도가 풀렸는데 ⏳ 가 그대로 남는 것을 방지.
-                if (this._retryId)
-                    GLib.Source.remove(this._retryId);
-                this._retryId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT, RATE_LIMIT_BACKOFF_MS + 1000, () => {
-                        this._retryId = 0;
-                        if (!this._destroyed && this.visible)
-                            this._doFetch();
-                        return GLib.SOURCE_REMOVE;
-                    });
-                break;
-            case 'auth':
-                this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
-                    '인증 오류 (토큰 만료?)',
-                    '~/.claude 에서 Claude Code 로그인 상태 확인');
-                break;
-            default:
-                this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
-                    '응답 오류 (네트워크?)', '잠시 후 다시 시도하세요');
+                this._hasValue = true;
+            } else if (r.kind === 'auth') {
+                this._onAuthFail('인증 오류 (토큰 만료?)');
+            } else {
+                this._onTransient();
             }
         });
+    }
+
+    // 지속적 인증 실패: 항상 빨간 ⚠ 로 알린다 (토큰 만료/로그인 필요).
+    _onAuthFail(msg) {
+        this._hasValue = false;
+        this._setError(`${GLYPH} ⚠`, COLOR_ERROR, msg,
+            '~/.claude 에서 Claude Code 로그인 상태 확인');
+    }
+
+    // 일시적 실패(429·네트워크 등): 값이 있으면 그대로 두고(깜빡임 방지),
+    // 한 번도 못 받았으면 콜드스타트 '…' 만 보여준다. 다음 폴링에서 자연 복구.
+    _onTransient() {
+        if (this._hasValue)
+            return;
+        this._setError(`${GLYPH} …`, '', '연결 중…',
+            '다음 갱신에서 자동으로 다시 시도합니다');
     }
 
     // 주간 모델별 항목(Opus/Sonnet): 값이 있으면 채워 보이고, null 이면 숨긴다.
