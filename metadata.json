@@ -1,0 +1,8 @@
+{
+  "uuid": "claude-usage@gwang.local",
+  "name": "Claude Usage",
+  "description": "Claude Code 사용량(5시간 세션 / 주간 한도)을 상단 패널 시계 옆에 표시합니다. 데이터는 ~/.claude/.credentials.json 의 OAuth 토큰으로 api.anthropic.com/api/oauth/usage 를 호출해 가져옵니다 (Claude Code /usage 와 동일).",
+  "shell-version": ["45", "46", "47", "48"],
+  "version": 1,
+  "url": "https://local/claude-usage"
+}
