@@ -32,10 +32,11 @@ const HOME = GLib.get_home_dir();
 const CRED_PATH = GLib.build_filenamev([HOME, '.claude', '.credentials.json']);
 const PROJECTS_DIR = GLib.build_filenamev([HOME, '.claude', 'projects']);
 
-const COOLDOWN_MS = 15000;        // 연속 활동 중 fetch 최소 간격
+const COOLDOWN_MS = 30000;        // 연속 활동 중 fetch 최소 간격 (비공식 엔드포인트라 보수적으로)
 const TRAILING_MS = 6000;         // 마지막 활동 후 최종 fetch 까지 대기
 const IDLE_HIDE_SECONDS = 180;    // 이 시간 동안 활동 없으면 패널에서 숨김
 const CURL_TIMEOUT = '15';        // curl --max-time (초)
+const RATE_LIMIT_BACKOFF_MS = 60000;  // 429 수신 후 추가 호출 억제 시간 (윈도우 미공개 → 추정값)
 
 const GLYPH = '⟠';                // 패널 라벨 접두 글리프
 const COLOR_ERROR = '#e06c75';    // 에러 상태 (빨강)
@@ -69,6 +70,25 @@ function rounded(v) {
     return Math.round(v ?? 0);
 }
 
+// 응답 본문을 분류한다 (순수 함수 — 네트워크/위젯 의존 0, 오프라인 테스트 가능).
+// 반환 kind: 'ok'(+data) | 'rate_limit' | 'auth' | 'bad'
+//   rate_limit: 429 (토큰 정상, 요청 과다) — 잠시 후 자동 재시도
+//   auth:       authentication_error 등 (토큰 만료/로그인 필요)
+//   bad:        비-JSON(프록시 HTML 등)·형식 불일치 — 네트워크 문제로 취급
+function classifyResponse(stdout) {
+    let data;
+    try {
+        data = JSON.parse(stdout);
+    } catch (_e) {
+        return {kind: 'bad'};
+    }
+    if (data?.error)
+        return {kind: data.error.type === 'rate_limit_error' ? 'rate_limit' : 'auth'};
+    if (data?.five_hour)
+        return {kind: 'ok', data};
+    return {kind: 'bad'};
+}
+
 const ClaudeUsageIndicator = GObject.registerClass(
 class ClaudeUsageIndicator extends PanelMenu.Button {
     _init() {
@@ -81,6 +101,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._idleId = 0;
         this._trailingId = 0;
         this._lastFetchMs = 0;      // 마지막 fetch 시각 (monotonic ms)
+        this._backoffUntilMs = 0;   // 이 시각 전까지는 fetch 억제 (429 백오프)
         this._fetchInFlight = false; // 진행 중 fetch 중복 방지
         this._lastLabel = null;     // 1%-가드: 직전 표시 문자열
 
@@ -278,12 +299,13 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._label.style = color ? `color: ${color}; font-weight: bold;` : '';
     }
 
-    _setError(msg) {
+    // 비정상 상태 표시. labelText/color 로 패널 글리프를, msg/hint 로 메뉴 2줄을 그린다.
+    _setError(labelText, color, msg, hint) {
         if (this._destroyed)
             return;
-        this._setLabel(`${GLYPH} ⚠`, COLOR_ERROR);
-        this._fiveHourItem.label.text = `오류: ${msg}`;
-        this._weeklyItem.label.text = '~/.claude 에서 Claude Code 로그인 상태 확인';
+        this._setLabel(labelText, color);
+        this._fiveHourItem.label.text = msg;
+        this._weeklyItem.label.text = hint;
         this._opusItem.visible = false;
         this._sonnetItem.visible = false;
     }
@@ -293,11 +315,16 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             return;
         if (this._fetchInFlight)
             return;                 // 진행 중인 요청이 있으면 새로 띄우지 않음
-        this._lastFetchMs = GLib.get_monotonic_time() / 1000;
+        const nowMs = GLib.get_monotonic_time() / 1000;
+        if (nowMs < this._backoffUntilMs)
+            return;                 // 429 백오프 중 — 호출 억제 (패널엔 이미 ⏳ 표시)
+        this._lastFetchMs = nowMs;
 
         const token = readToken();
         if (!token) {
-            this._setError('토큰 없음 (.credentials.json)');
+            this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
+                '토큰 없음 (.credentials.json)',
+                '~/.claude 에서 Claude Code 로그인 상태 확인');
             return;
         }
 
@@ -310,7 +337,8 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
                 Gio.SubprocessFlags.STDOUT_PIPE |
                 Gio.SubprocessFlags.STDERR_PIPE);
         } catch (_e) {
-            this._setError('curl 실행 실패');
+            this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
+                'curl 실행 실패', 'curl 이 설치돼 있는지 확인');
             return;
         }
 
@@ -328,13 +356,27 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             this._fetchInFlight = false;
             if (this._destroyed)
                 return;
-            try {
-                const data = JSON.parse(stdout);
-                if (!data || !data.five_hour)
-                    throw new Error('unexpected');
-                this._update(data);
-            } catch (_e) {
-                this._setError('응답 오류 (토큰 만료?)');
+
+            const r = classifyResponse(stdout);
+            switch (r.kind) {
+            case 'ok':
+                this._update(r.data);
+                break;
+            case 'rate_limit':
+                // 토큰은 정상 — 단지 호출 과다. 빨강 ⚠ 대신 노랑 ⏳ 로 구분하고 백오프.
+                this._backoffUntilMs = GLib.get_monotonic_time() / 1000 + RATE_LIMIT_BACKOFF_MS;
+                this._setError(`${GLYPH} ⏳`, COLOR_WARN,
+                    '요청 과다 — 잠시 후 자동 재시도',
+                    '레이트리밋(토큰 정상). 활동 시 다시 시도합니다.');
+                break;
+            case 'auth':
+                this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
+                    '인증 오류 (토큰 만료?)',
+                    '~/.claude 에서 Claude Code 로그인 상태 확인');
+                break;
+            default:
+                this._setError(`${GLYPH} ⚠`, COLOR_ERROR,
+                    '응답 오류 (네트워크?)', '잠시 후 다시 시도하세요');
             }
         });
     }
